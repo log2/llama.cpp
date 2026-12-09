@@ -795,12 +795,10 @@ static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restr
 
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
-        vdst[i] = hvx_vec_f32_to_f16(hvx_vec_ceil_f32(Q6_V_lo_W(p)), hvx_vec_ceil_f32(Q6_V_hi_W(p)));
+        vdst[i] = hvx_vec_ceil_f16(vsrc[i]);
     }
     if (nloe) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
-        HVX_Vector v = hvx_vec_f32_to_f16(hvx_vec_ceil_f32(Q6_V_lo_W(p)), hvx_vec_ceil_f32(Q6_V_hi_W(p)));
+        HVX_Vector v = hvx_vec_ceil_f16(vsrc[i]);
         hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, v);
     }
 }
