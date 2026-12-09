@@ -1136,26 +1136,15 @@ done:
     FARF(HIGH, "rope: %d/%d: (%u:%u)\n", ith, nth, src0_start_row, src0_end_row);
 }
 
+// theta_powers[k] = theta_scale^k for k in [0, 32). Computed with scalar IEEE float multiplies, once per op.
+// The previous HVX version squared qf32 values (Q6_Vqf32_vmpy_Vqf32Vqf32) and lost enough precision on
+// v69 that thetas drifted by up to ~1e-2 relative for theta_scale close to 1 (e.g. n_dims = 768).
 static inline void hvx_rope_init_theta_powers(float * dst, float theta_scale) {
-    static const int32_t lane_idx[32] __attribute__((aligned(128))) = {
-         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-    };
-    const HVX_Vector v_idx = *(const HVX_Vector *) lane_idx;
-    HVX_Vector v = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(1.0f), Q6_V_vzero());
-    HVX_Vector p = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(theta_scale), Q6_V_vzero());
-
-    #pragma clang loop unroll(full)
-    for (int bit = 0; bit < 5; ++bit) {
-        const HVX_Vector     mask = Q6_V_vsplat_R(1 << bit);
-        const HVX_VectorPred q    = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v_idx, mask), mask);
-        v = Q6_V_vmux_QVV(q, Q6_Vqf32_vmpy_Vqf32Vqf32(v, p), v);
-        if (bit < 4) {
-            p = Q6_Vqf32_vmpy_Vqf32Vqf32(p, p);
-        }
+    float p = 1.0f;
+    for (int k = 0; k < 32; ++k) {
+        dst[k] = p;
+        p *= theta_scale;
     }
-
-    hvx_vmemu(dst) = Q6_Vsf_equals_Vqf32(v);
 }
 
 static int execute_op_rope(struct htp_ops_context * octx) {
