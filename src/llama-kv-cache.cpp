@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -61,6 +62,26 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+ggml_backend_dev_t llama_kv_dev_layer(const llama_model & model, int il) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+
+    static const char * ovr = getenv("LLAMA_KV_BUFT_OVERRIDE");
+    if (!ovr || !*ovr || !dev || strncmp(ggml_backend_dev_name(dev), "HTP", 3) != 0) {
+        return dev;
+    }
+
+    ggml_backend_dev_t dev_ovr = ggml_backend_dev_by_name(ovr);
+    if (!dev_ovr) {
+        static bool warned = false;
+        if (!warned) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_BUFT_OVERRIDE=%s: device not found, ignoring\n", __func__, ovr);
+            warned = true;
+        }
+        return dev;
+    }
+    return dev_ovr;
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -214,7 +235,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = llama_kv_dev_layer(model, il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);

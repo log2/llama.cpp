@@ -17,6 +17,12 @@ struct llama_context;
 // llama_kv_cache
 //
 
+struct llama_model;
+
+// device that holds the K/V cache of layer il: model.dev_layer(il), unless the opt-in env var
+// LLAMA_KV_BUFT_OVERRIDE=<device name> (e.g. Vulkan0 or CPU) is set and the layer device is an HTP device
+ggml_backend_dev_t llama_kv_dev_layer(const llama_model & model, int il);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
