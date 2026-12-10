@@ -3973,9 +3973,14 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
 
 #if defined(__ANDROID__)
-    if (opt_arch < 75) {
+    // Experimental: GGML_HEXAGON_ALLOW_MULTI=1 skips the single-session clamp (default behaviour unchanged)
+    const char * str_allow_multi = getenv("GGML_HEXAGON_ALLOW_MULTI");
+    const bool   allow_multi     = str_allow_multi && atoi(str_allow_multi) != 0;
+    if (opt_arch < 75 && !allow_multi) {
         opt_ndev = 1;
         GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
+    } else if (opt_arch < 75 && opt_ndev > 1) {
+        GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_ALLOW_MULTI=1: %zu sessions on v%d (experimental)\n", opt_ndev, opt_arch);
     }
 #endif
 
@@ -3989,6 +3994,13 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
         opt_fa_select = 2;
         GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
+    }
+    if (opt_arch < 73 && total_sessions > 1 && !str_vtcm_size) {
+        // v69 sessions hold their VTCM for their whole lifetime (no cached release), so split the
+        // 8 MiB between sessions or the second acquire would starve.
+        opt_vtcm_size = (8ul * MiB / total_sessions) & ~(1ul * MiB - 1);
+        if (opt_vtcm_size == 0) opt_vtcm_size = 1ul * MiB;
+        GGML_LOG_INFO("ggml-hex: v%d multi-session: VTCM per session %zu MB\n", opt_arch, opt_vtcm_size / MiB);
     }
     if (opt_arch < 73) {
         if (opt_mm_select > 2) {
