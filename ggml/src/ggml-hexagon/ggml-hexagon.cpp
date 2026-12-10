@@ -89,6 +89,7 @@ size_t opt_nhvx       = 0; // use all
 int    opt_nhmx       = 1; // when set, enable HMX; when 0, use HVX only
 size_t opt_vtcm_size  = 0; // VTCM size override in bytes; 0 = auto-detect
 size_t opt_vmem       = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for buffer mappings
+size_t opt_map_budget = 0;  // opt-in limit for non-pinned host mappings per session; 0 = off
 int    opt_etm        = 0;
 int    opt_verbose    = 0;
 int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
@@ -333,6 +334,9 @@ struct ggml_hexagon_session {
     size_t   max_vmem    = 0;
     uint32_t fence_seq   = 0;
 
+    uint64_t map_use_seq     = 0;  // batch counter for the mapping budget
+    uint64_t n_budget_unmaps = 0;
+
     std::atomic<uint64_t> batch_req_seq{0};
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
@@ -381,6 +385,7 @@ struct ggml_hexagon_session {
     void flush_pending(bool all = true);
 
     void mmap_buffers();
+    void trim_mappings();
     void clone_buffer(const ggml_hexagon_shared_buffer*);
     void release_buffer(const ggml_hexagon_shared_buffer*);
     void unclone_buffer(const ggml_hexagon_shared_buffer*);
@@ -469,6 +474,7 @@ struct ggml_hexagon_shared_buffer {
     bool     mapped;
     bool     pinned;
     bool     extended;
+    uint64_t last_use = 0;  // sess->map_use_seq of the last batch that referenced this buffer
 
     const char * c_name() const { return sess->c_name(); }
     uint8_t *    base()   const { return mem ? mem->base : nullptr; }
@@ -1567,6 +1573,10 @@ struct ggml_hexagon_opbatch {
         if (check_tens && (extra_tens + n_tens) > n_tens_max) return false;
         if ((extra_vmem + b_vmem) > b_vmem_max) return false;
 
+        // The mapping budget is a soft limit: split batches on it, but always accept the first real op.
+        const unsigned int n_prologue = sess->mdev.count > 1 ? 1 : 0;  // HTP_OP_MDEV_GROUP
+        if (opt_map_budget && n_ops > n_prologue && extra_vmem > 0 && (extra_vmem + b_vmem) > opt_map_budget) return false;
+
         return true;
     }
 
@@ -2112,15 +2122,96 @@ void ggml_hexagon_session::enqueue_allreduce(
     this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
-void ggml_hexagon_session::mmap_buffers() {
-    auto collect_session = [](ggml_hexagon_session * sess, std::unordered_set<ggml_hexagon_shared_buffer *> & unmapped) {
+// Unmap idle buffers so that mapping the buffers of the current batch stays within opt_map_budget.
+void ggml_hexagon_session::trim_mappings() {
+    std::vector<ggml_hexagon_session *> sessions = { this };
+    for (auto & sub : this->mdev.sessions) {
+        sessions.push_back(sub.get());
+    }
+
+    bool drained = false;
+    for (auto * sess : sessions) {
+        size_t mapped = 0;
+        size_t add    = 0;
+        std::vector<ggml_hexagon_shared_buffer *> idle;
+
+        const uint64_t use_seq = ++sess->map_use_seq;
+
+        auto visit = [&](ggml_hexagon_shared_buffer * sbuf) {
+            if (sbuf->pinned) return;
+            const bool needed = op_batch->find_buffer(sbuf->fd()) >= 0;  // mdev subs run the same batch
+            if (needed) {
+                sbuf->last_use = use_seq;
+            }
+            if (sbuf->mapped) {
+                mapped += sbuf->size();
+                if (!needed) {
+                    idle.push_back(sbuf);
+                }
+            } else if (needed) {
+                add += sbuf->size();
+            }
+        };
         for (auto * sbuf : sess->buffers) {
-            if (!sbuf->mapped) {
+            visit(sbuf);
+        }
+        for (auto & [fd, clone] : sess->cloned_buffers) {
+            visit(clone.get());
+        }
+
+        if (mapped + add <= opt_map_budget || idle.empty()) {
+            continue;
+        }
+
+        // Nothing in flight may use a victim
+        if (!drained) {
+            flush_pending(true);
+            drained = true;
+        }
+
+        // Most recently used first: layers are scanned cyclically, so LRU would thrash
+        std::sort(idle.begin(), idle.end(), [](const auto * a, const auto * b) {
+            if (a->last_use != b->last_use) {
+                return a->last_use > b->last_use;
+            }
+            if (a->size() != b->size()) {
+                return a->size() > b->size();
+            }
+            return a->fd() < b->fd();
+        });
+
+        for (auto * sbuf : idle) {
+            if (mapped + add <= opt_map_budget) break;
+
+            sbuf->unmap();  // also drops the DSP side mapping (htp_iface_munmap)
+            mapped -= sbuf->size();
+            sess->n_budget_unmaps++;
+
+            HEX_VERBOSE("ggml-hex: %s map-budget unmap #%llu : fd %d size %zu : mapped %zu add %zu budget %zu\n",
+                    sess->c_name(), (unsigned long long) sess->n_budget_unmaps, sbuf->fd(), sbuf->size(),
+                    mapped, add, opt_map_budget);
+        }
+    }
+}
+
+void ggml_hexagon_session::mmap_buffers() {
+    if (opt_map_budget) {
+        trim_mappings();
+    }
+
+    // With a mapping budget only the buffers referenced by the current batch are mapped
+    auto needed = [this](const ggml_hexagon_shared_buffer * sbuf) {
+        return !opt_map_budget || op_batch->find_buffer(sbuf->fd()) >= 0;
+    };
+
+    auto collect_session = [&needed](ggml_hexagon_session * sess, std::unordered_set<ggml_hexagon_shared_buffer *> & unmapped) {
+        for (auto * sbuf : sess->buffers) {
+            if (!sbuf->mapped && needed(sbuf)) {
                 unmapped.insert(sbuf);
             }
         }
         for (auto & [fd, clone] : sess->cloned_buffers) {
-            if (!clone->mapped) {
+            if (!clone->mapped && needed(clone.get())) {
                 unmapped.insert(clone.get());
             }
         }
@@ -2503,6 +2594,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 
 void ggml_hexagon_session::release() noexcept(true) {
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
+    if (opt_map_budget) {
+        GGML_LOG_INFO("ggml-hex: %s map-budget unmaps: %llu\n", this->name.c_str(),
+                      (unsigned long long) this->n_budget_unmaps);
+    }
 
     this->mdev.sessions.clear();
 
@@ -3690,6 +3785,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_ndev     = getenv("GGML_HEXAGON_NDEV");
     const char * str_arch     = getenv("GGML_HEXAGON_ARCH");
     const char * str_vmem     = getenv("GGML_HEXAGON_VMEM");
+    const char * str_map_budget = getenv("GGML_HEXAGON_MAP_BUDGET");
     const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
     const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
@@ -3785,6 +3881,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         opt_mbuf_static = 256ul * 1024 * 1024;
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
+    opt_map_budget = str_map_budget ? parse_size(str_map_budget) : 0;
+    if (opt_map_budget) {
+        GGML_LOG_INFO("ggml-hex: host mapping budget %zu\n", opt_map_budget);
+    }
     opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
 
     // Parse device configuration

@@ -361,6 +361,12 @@ Notes:
   are placed in host buffers as well. On older drivers/FW, large models can run out of IOVA space when these are mapped.
   Pass `--no-host` to keep CPU-assigned weights in regular CPU memory (`-ot ...=CPU` alone is not sufficient).
 
+- `GGML_HEXAGON_MAP_BUDGET=0` (default: 0, disabled)
+  Soft limit on the non-pinned buffer mappings of each session. Accepts `K`, `M` and `G` suffixes; a plain number is in MB.
+  Buffers are mapped only when a batch references them; before exceeding the limit, pending batches are drained and
+  idle buffers are unmapped, most recently used first. Op batches are split to fit, but a single op that needs more
+  than the budget still runs. Expect lower throughput when the model does not fit in the budget.
+
 - `GGML_HEXAGON_DMA64=0` (default: enabled on v81+)
   Disables 64-bit DMA for model weights. Set to `1` to enable it explicitly on a supported architecture.
 
