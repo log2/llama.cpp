@@ -577,6 +577,20 @@ static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
 }
 #endif
 
+// Make the online-softmax rescale factor exactly 1.0 when the running max is unchanged (x_src == +/-0).
+// Below v81 hvx_vec_exp2_neg_f16 returns 1 + 2^-10 for +0 and 1 - 2^-10 for -0. The factor is applied
+// to the O and l accumulators once per KV block, so the error compounds as (1 +/- 2^-10)^n_blocks and
+// over-weights early keys on long contexts (relative weight ~1.65x after 512 blocks of 64 keys).
+static inline HVX_Vector fa_exp2_rescale_unity(HVX_Vector x_src, HVX_Vector e) {
+#if __HVX_ARCH__ >= 81
+    (void) x_src;
+    return e;
+#else
+    const HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(x_src, Q6_Vh_vsplat_R(0x7FFF)), Q6_V_vzero());
+    return Q6_V_vmux_QVV(q_zero, Q6_Vh_vsplat_R(0x3C00), e);
+#endif
+}
+
 static __attribute__((noinline)) void fa_hvx_zero_acc(float * dst, uint32_t n) {
     hvx_splat_f32_a((uint8_t *) dst, 0, n);
 }
@@ -943,7 +957,7 @@ static __attribute__((noinline)) void fa_hvx_sfm_pv_block(
     const HVX_Vector m_new     = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
     const HVX_Vector diff_vec  = HVX_OP_SUB_F32(m_prev, m_new);
     const HVX_Vector diff_f16  = hvx_vec_f32_to_f16(diff_vec, diff_vec);
-    const HVX_Vector ms_f16    = hvx_vec_exp2_neg_f16(hvx_vec_mul_f16_f16(diff_f16, v_log2e));
+    const HVX_Vector ms_f16    = fa_exp2_rescale_unity(diff_f16, hvx_vec_exp2_neg_f16(hvx_vec_mul_f16_f16(diff_f16, v_log2e)));
     const HVX_Vector ms_vec    = Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16));
 
     const HVX_Vector v_m_f16   = hvx_vec_f32_to_f16(m_new, m_new);
@@ -3014,7 +3028,8 @@ static __attribute__((noinline)) void fa_softmax_update_mld(
     const HVX_Vector     v_m_curr1       = Q6_Vsf_vmax_VsfVsf(m_prev_v1, Q6_V_hi_W(rowmax_acc_pair));
     const HVX_Vector     v_m_diff0       = HVX_OP_SUB_F32(m_prev_v0, v_m_curr0);
     const HVX_Vector     v_m_diff1       = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
-    const HVX_Vector     exp_m_diff_f16  = fa_exp2_neg_f16(hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1));
+    const HVX_Vector     v_m_diff_f16    = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
+    const HVX_Vector     exp_m_diff_f16  = fa_exp2_rescale_unity(v_m_diff_f16, fa_exp2_neg_f16(v_m_diff_f16));
     const HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
     const HVX_Vector     l_prev_v0       = vtcm_l_vec[t0];
     const HVX_Vector     l_prev_v1       = vtcm_l_vec[t1];
@@ -3451,7 +3466,7 @@ static inline void fa_softmax_impl(
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
         HVX_Vector v_m_diff_f16   = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
-        HVX_Vector exp_m_diff_f16 = fa_exp2_neg_f16(v_m_diff_f16);
+        HVX_Vector exp_m_diff_f16 = fa_exp2_rescale_unity(v_m_diff_f16, fa_exp2_neg_f16(v_m_diff_f16));
 
         HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
         HVX_Vector exp_m_diff0 = Q6_V_lo_W(exp_m_diff_pair);
@@ -4049,7 +4064,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
         HVX_Vector     v_m_diff_f16    = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
-        HVX_Vector     exp_m_diff_f16  = hvx_vec_exp2_neg_f16(v_m_diff_f16);
+        HVX_Vector     exp_m_diff_f16  = fa_exp2_rescale_unity(v_m_diff_f16, hvx_vec_exp2_neg_f16(v_m_diff_f16));
         HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
         HVX_Vector     exp_m_diff0     = Q6_V_lo_W(exp_m_diff_pair);
         HVX_Vector     exp_m_diff1     = Q6_V_hi_W(exp_m_diff_pair);
