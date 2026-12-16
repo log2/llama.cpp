@@ -1649,6 +1649,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         gdn_dma_push_tile_inputs(dma_q, q_spad[0], k_spad[0], v_spad[0], g_spad[0], beta_spad[0],
                                  q, k, v, g, beta, iq3, iq1, ik3, ik1, iv3, iv1,
                                  0, first_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
+        dma_queue_push(dma_q, dma_make_data(0, o_spad[0]), 0, 0, 0, 0);
 
         for (uint32_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
             const uint32_t curr_buf    = tile_idx & 1;
@@ -1659,9 +1660,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
             for (int d = 0; d < 5; ++d) {
                 dma_queue_pop(dma_q);
             }
-            if (tile_idx > 0) {
-                dma_queue_pop(dma_q);
-            }
+            dma_queue_pop(dma_q);
 
             if (K <= 1 && tile_idx + 1 < n_tiles) {
                 const uint32_t next_t_base = (tile_idx + 1) * HTP_GDN_TOKEN_TILE;
@@ -2004,6 +2003,16 @@ static inline void gdn_hmx_dot_tile_deep(
     __fp16 *       out_tile,
     uint32_t       dot_range
 ) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 :deep needs its own activation control word; n_tiles <= 4 here (S_v <= 128)
+    hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, (dot_range + 1u) / HMX_FP16_TILE_SIZE);
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        :
+        : "r"(out_tile), "r"(0)
+        : "memory"
+    );
+#else
     asm volatile(
         HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
         HMX_STORE_AFTER_F16("%3", "%4")
@@ -2011,6 +2020,7 @@ static inline void gdn_hmx_dot_tile_deep(
         : "r"(dot_range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
         : "memory"
     );
+#endif
 }
 
 static inline void gdn_hmx_run_gemm(
@@ -2810,6 +2820,52 @@ static __attribute__((noinline)) void gdn_hvx_phase1b(
 
     const HVX_Vector v_zero_f16  = Q6_V_vzero();
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+
+    // Cumulative gate in FP32. Rounding gamma to FP16 before the subtraction (|gamma| up to ~64*20)
+    // gives an absolute error of 0.25..0.5 in gamma_t - gamma_s, i.e. up to 28%..65% error in
+    // exp(gamma_t - gamma_s) for tokens with a weak gate. Subtract in FP32, convert the (clamped,
+    // log2-scaled) difference to FP16 only for the exp2.
+    const HVX_Vector v_zero_f32  = Q6_V_vzero();
+    const HVX_Vector v_neg20_f32 = hvx_vec_splat_f32(-20.0f);
+    const HVX_Vector v_log2e_f32 = hvx_vec_splat_f32(1.4426950408889634f);
+    const HVX_Vector v_g0        = hvx_vmem(head->g_f32 + 0);
+    const HVX_Vector v_g1        = hvx_vmem(head->g_f32 + 32);
+    const HVX_Vector v_gam0      = hvx_prefix_scan_f32(v_g0, Q6_V_vzero());
+    const HVX_Vector v_gam1      = hvx_prefix_scan_f32(v_g1, hvx_splat_last_f32(v_gam0));
+
+    uint32_t gamma_f32[64] __attribute__((aligned(128)));
+    hvx_vmem(gamma_f32 + 0)  = v_gam0;
+    hvx_vmem(gamma_f32 + 32) = v_gam1;
+
+    HVX_Vector * restrict p_decay_a = (HVX_Vector *) head->decay_a;
+
+    p_decay_a[0] = Q6_V_vand_QV(Q6_Q_vsetq2_R(2), v_one_f16);
+
+    #pragma nounroll
+    for (uint32_t t = 1u; t < 64u; ++t) {
+        const HVX_Vector v_gt = Q6_V_vsplat_R(gamma_f32[t]);
+        const HVX_Vector d0   = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(v_gt, v_gam0), v_zero_f32, v_neg20_f32);
+        const HVX_Vector d1   = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(v_gt, v_gam1), v_zero_f32, v_neg20_f32);
+        const HVX_Vector diff_log2e = hvx_vec_f32_to_f16(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d0, v_log2e_f32)),
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d1, v_log2e_f32)));
+
+        const HVX_Vector v_exp = hvx_vec_exp2_neg_f16(diff_log2e);
+
+        const HVX_VectorPred mask_lt = Q6_Q_vsetq2_R(2u * t);
+        if (t < 63u) {
+            const HVX_VectorPred mask_le   = Q6_Q_vsetq2_R(2u * (t + 1u));
+            const HVX_VectorPred mask_diag = Q6_Q_and_QQn(mask_le, mask_lt);
+            p_decay_a[t] = Q6_V_vmux_QVV(mask_diag, v_one_f16, Q6_V_vand_QV(mask_lt, v_exp));
+        } else {
+            const HVX_Vector     v_m       = Q6_V_vand_QV(mask_lt, v_exp);
+            const HVX_VectorPred mask_le_t = Q6_Q_vcmp_eq_VhVh(v_zero_f16, v_zero_f16);
+            const HVX_VectorPred mask_diag = Q6_Q_and_QQn(mask_le_t, mask_lt);
+            p_decay_a[63] = Q6_V_vmux_QVV(mask_diag, v_one_f16, v_m);
+        }
+    }
+#else
     const HVX_Vector v_log2e_f16 = hvx_vec_splat_f16(1.4426950408889634f);
     const HVX_Vector v_neg20_l2e = hvx_vec_splat_f16(-28.853900817779268f);
     const HVX_Vector v_gamma     = hvx_vmem(head->gamma);
@@ -2851,6 +2907,7 @@ static __attribute__((noinline)) void gdn_hvx_phase1b(
 
         p_decay_a[63] = Q6_V_vmux_QVV(mask_diag, v_one_f16, v_m);
     }
+#endif
 }
 
 static __attribute__((noinline)) void gdn_hvx_phase2(
@@ -3465,6 +3522,16 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
             gdn_barrier_worker_sync(barrier, &seq);
         }
 
+        // Prime dummy O(A) / O(B) slots so Step 2 pops unconditionally on c == 0
+        if (sub == 0u) {
+            if (active_a) {
+                dma_queue_push(dma_q, dma_make_data(0, head_a->o_buf[0]), 0, 0, 0, 0);
+            }
+            if (active_b) {
+                dma_queue_push(dma_q, dma_make_data(0, head_b->o_buf[0]), 0, 0, 0, 0);
+            }
+        }
+
         // 2-group ping-pong chunk loop: 6 barriers across both groups (3 per group)
         for (uint32_t c = 0u; c < n_chunks; ++c) {
             const uint32_t curr_buf     = c & 1u;
@@ -3581,7 +3648,7 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_V_PREP, info);
                 }
             }
-            if (c > 0u && sub == 0u) {
+            if (sub == 0u) {
                 if (active_a) {
                     dma_queue_pop(dma_q); // O(A, c-1)
                 }
@@ -3804,9 +3871,6 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_PREP, (uint16_t) (c + 1u));
                 }
             }
-            if (!has_next && sub == 0u && (active_a || active_b)) {
-                dma_queue_flush(dma_q);
-            }
             if (i == 0u) {
                 gdn_barrier_wait_workers(barrier, n_workers);
                 if (has_next) {
@@ -3819,6 +3883,9 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
             } else {
                 gdn_barrier_worker_sync(barrier, &seq);
             }
+        }
+        if (sub == 0u && (active_a || active_b)) {
+            dma_queue_flush(dma_q);
         }
     }
 }
